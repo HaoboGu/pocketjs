@@ -1032,17 +1032,17 @@ fn try_resync_damage<'a, const MAX_REGIONS: usize>(
     damage: &mut DamagePlan<MAX_REGIONS>,
     screen: DamageRect,
 ) -> Result<bool, DamageError> {
-    if try_resync_window::<12, MAX_REGIONS>(
+    if try_resync_window::<32, 64, MAX_REGIONS>(
         ui, old_before, new_before, old_out, new_out, damage, screen,
     )? {
         return Ok(true);
     }
-    try_resync_window::<192, MAX_REGIONS>(
+    try_resync_window::<192, 256, MAX_REGIONS>(
         ui, old_before, new_before, old_out, new_out, damage, screen,
     )
 }
 
-fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
+fn try_resync_window<'a, const WIN: usize, const BUCKETS: usize, const MAX_REGIONS: usize>(
     ui: &impl RenderResources,
     old_before: &crate::DrawOps<'a>,
     new_before: &crate::DrawOps<'a>,
@@ -1078,14 +1078,22 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
     let mut new_cur = new_before.clone();
     let mut old_h1 = [0u32; WIN];
     let mut new_h1 = [0u32; WIN];
+    let mut old_pos = [0usize; WIN];
+    let mut new_pos = [0usize; WIN];
     let mut old_n = 0usize;
     let mut new_n = 0usize;
     let mut old_eof = false;
     let mut new_eof = false;
+    let mut has_scissor = false;
 
     while old_n < WIN {
+        let pos = old_cur.position();
         match old_cur.step() {
             Some(Ok(op)) => {
+                if op.opcode == spec::draw_op::SCISSOR || op.opcode == spec::draw_op::SCISSOR_POP {
+                    has_scissor = true;
+                }
+                old_pos[old_n] = pos;
                 old_h1[old_n] = hash_op(&op);
                 old_n += 1;
             }
@@ -1096,9 +1104,15 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
             }
         }
     }
+    let old_end = old_cur.position();
     while new_n < WIN {
+        let pos = new_cur.position();
         match new_cur.step() {
             Some(Ok(op)) => {
+                if op.opcode == spec::draw_op::SCISSOR || op.opcode == spec::draw_op::SCISSOR_POP {
+                    has_scissor = true;
+                }
+                new_pos[new_n] = pos;
                 new_h1[new_n] = hash_op(&op);
                 new_n += 1;
             }
@@ -1109,6 +1123,7 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
             }
         }
     }
+    let new_end = new_cur.position();
 
     if old_n == 0 || new_n == 0 {
         return Ok(false);
@@ -1129,17 +1144,116 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
         }
     };
 
-    // 256-bucket chained hash table over `0..old_valid`, inserted in reverse so
-    // bucket chains iterate in ascending `i` order.
-    let mut head = [0xffu8; 256];
+    // Chained hash table over `0..old_valid`, inserted in reverse so bucket
+    // chains iterate in ascending `i` order. Overwriting `old_h1` in place
+    // keeps the stack frame compact for 32-bit embedded stacks.
+    let bucket_mask = BUCKETS - 1;
+    let mut head = [0xffu8; BUCKETS];
     let mut next = [0xffu8; WIN];
-    let mut old_ph = [0u32; WIN];
+    for i in 0..old_valid {
+        old_h1[i] = pair_hash(&old_h1, i, old_n, old_eof);
+    }
     for i in (0..old_valid).rev() {
-        let ph = pair_hash(&old_h1, i, old_n, old_eof);
-        old_ph[i] = ph;
-        let b = ((ph ^ (ph >> 8)) & 0xff) as usize;
+        let ph = old_h1[i];
+        let b = ((ph ^ (ph >> 8)) as usize) & bucket_mask;
         next[i] = head[b];
         head[b] = i as u8;
+    }
+
+    // Fast path: when no scissor record appears in either lookahead window and
+    // both streams share the same entry clip state, verify candidates and
+    // replay displaced damage directly from recorded word offsets without
+    // cloning `DrawOps` or re-decoding prefixes.
+    if !has_scissor && old_before.same_clip_state(new_before) {
+        let old_words = old_before.words();
+        let new_words = new_before.words();
+        let entry_clip = old_before.current_clip();
+        let slice_at = |words: &'a [u32], pos: &[usize; WIN], n: usize, end: usize, idx: usize| {
+            let start = pos[idx];
+            let stop = if idx + 1 < n { pos[idx + 1] } else { end };
+            &words[start..stop]
+        };
+
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_sum = usize::MAX;
+        for j in 0..new_valid {
+            if j >= best_sum {
+                break;
+            }
+            let ph = pair_hash(&new_h1, j, new_n, new_eof);
+            let b = ((ph ^ (ph >> 8)) as usize) & bucket_mask;
+            let mut cur = head[b];
+            while cur != 0xff {
+                let i = cur as usize;
+                cur = next[i];
+                let sum = i + j;
+                if sum == 0 {
+                    continue;
+                }
+                if sum >= best_sum {
+                    break;
+                }
+                if old_h1[i] != ph {
+                    continue;
+                }
+                let both_have_next = i + 1 < old_n && j + 1 < new_n;
+                let both_at_eof = i + 1 == old_n && j + 1 == new_n && old_eof && new_eof;
+                if !both_have_next && !both_at_eof {
+                    continue;
+                }
+                let oi = slice_at(old_words, &old_pos, old_n, old_end, i);
+                let nj = slice_at(new_words, &new_pos, new_n, new_end, j);
+                if oi[0] != nj[0] || !same_words(oi, nj) {
+                    continue;
+                }
+                if both_have_next {
+                    let oi1 = slice_at(old_words, &old_pos, old_n, old_end, i + 1);
+                    let nj1 = slice_at(new_words, &new_pos, new_n, new_end, j + 1);
+                    if oi1[0] != nj1[0] || !same_words(oi1, nj1) {
+                        continue;
+                    }
+                }
+                best_sum = sum;
+                best = Some((i, j));
+                break;
+            }
+        }
+        if let Some((best_i, best_j)) = best {
+            for k in 0..best_i {
+                let w = slice_at(old_words, &old_pos, old_n, old_end, k);
+                let op = crate::Operation {
+                    opcode: w[0],
+                    words: w,
+                    clip: entry_clip,
+                };
+                damage.add(op_bounds(ui, &op), screen);
+            }
+            for k in 0..best_j {
+                let w = slice_at(new_words, &new_pos, new_n, new_end, k);
+                let op = crate::Operation {
+                    opcode: w[0],
+                    words: w,
+                    clip: entry_clip,
+                };
+                damage.add(op_bounds(ui, &op), screen);
+            }
+            let next_old = if best_i + 1 < old_n {
+                old_pos[best_i + 1]
+            } else {
+                old_end
+            };
+            let next_new = if best_j + 1 < new_n {
+                new_pos[best_j + 1]
+            } else {
+                new_end
+            };
+            *old_out = old_before.clone();
+            old_out.set_position(next_old);
+            *new_out = new_before.clone();
+            new_out.set_position(next_new);
+            return Ok(true);
+        }
+        return Ok(false);
     }
 
     let op_eq = |a: &crate::Operation<'_>, b: &crate::Operation<'_>| -> bool {
@@ -1154,7 +1268,7 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
             break;
         }
         let ph = pair_hash(&new_h1, j, new_n, new_eof);
-        let b = ((ph ^ (ph >> 8)) & 0xff) as usize;
+        let b = ((ph ^ (ph >> 8)) as usize) & bucket_mask;
         let mut cur = head[b];
         while cur != 0xff {
             let i = cur as usize;
@@ -1166,7 +1280,7 @@ fn try_resync_window<'a, const WIN: usize, const MAX_REGIONS: usize>(
             if sum >= best_sum {
                 break;
             }
-            if old_ph[i] != ph {
+            if old_h1[i] != ph {
                 continue;
             }
             // Both must either have a next op or both be at EOF.

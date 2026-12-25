@@ -56,6 +56,7 @@ pub struct Operation<'a> {
 }
 
 /// Number of words in the complete operation at `at`.
+#[inline(always)]
 pub fn word_len(words: &[u32], at: usize) -> Result<usize, DecodeError> {
     let words = words.get(at..).ok_or(DecodeError::Truncated)?;
     let opcode = *words.first().ok_or(DecodeError::Truncated)?;
@@ -152,6 +153,11 @@ impl<'a> DrawOps<'a> {
         self.at = at;
     }
 
+    #[inline(always)]
+    pub(crate) fn words(&self) -> &'a [u32] {
+        self.words
+    }
+
     /// This state over `words`, whose records before the current position are
     /// the ones already read.
     pub(crate) fn rebind_words<'b>(&self, words: &'b [u32]) -> DrawOps<'b> {
@@ -207,33 +213,73 @@ impl<'a> DrawOps<'a> {
     }
 
     /// Advance across complete operations ending at or before `limit`, updating
-    /// the scissor stack and skipping 4-word `RECT` runs without constructing
-    /// `Operation` records.
+    /// the scissor stack and skipping fixed-length opcodes inline without
+    /// constructing `Operation` records.
     pub(crate) fn advance_to(&mut self, limit: usize) -> Result<(), DecodeError> {
         let words = self.words;
         let bound = limit.min(words.len());
-        while self.at < bound {
-            while self.at + 4 <= bound && words[self.at] == draw_op::RECT {
-                self.at += 4;
-            }
-            if self.at >= bound {
-                break;
-            }
-            let len = word_len(words, self.at)?;
-            if self.at + len > limit {
-                break;
-            }
-            match words[self.at] {
+        let mut at = self.at;
+        while at < bound {
+            let op = words[at];
+            let len = match op {
+                draw_op::RECT => 4,
+                draw_op::TEX_QUAD => 9,
+                draw_op::GRAD_RECT => 6,
+                draw_op::TRI => 7,
+                draw_op::TEX_TRI => 12,
                 draw_op::SCISSOR => {
+                    if at + 3 > words.len() {
+                        self.at = at;
+                        return Err(DecodeError::Truncated);
+                    }
+                    if at + 3 > limit {
+                        break;
+                    }
+                    self.at = at;
                     self.push_clip().inspect_err(|_| self.finished = true)?;
+                    at += 3;
+                    continue;
                 }
                 draw_op::SCISSOR_POP => {
+                    self.at = at;
                     self.pop_clip().inspect_err(|_| self.finished = true)?;
+                    at += 1;
+                    continue;
                 }
-                _ => {}
+                draw_op::GLYPH_RUN => {
+                    if at + 2 > words.len() {
+                        self.at = at;
+                        return Err(DecodeError::Truncated);
+                    }
+                    let count = (words[at + 1] >> 16) as usize;
+                    3 + count * 2
+                }
+                draw_op::TEXT_RUN | draw_op::TEXT_RUN_XF => {
+                    if at + 8 > words.len() {
+                        self.at = at;
+                        return Err(DecodeError::Truncated);
+                    }
+                    let bytes = words[at + 7] as usize;
+                    let header = if op == draw_op::TEXT_RUN { 8usize } else { 12 };
+                    header
+                        .checked_add(bytes.div_ceil(4))
+                        .ok_or(DecodeError::Truncated)?
+                }
+                _ => {
+                    self.at = at;
+                    return Err(DecodeError::UnknownOperation);
+                }
+            };
+            if len > words.len() - at {
+                self.at = at;
+                return Err(DecodeError::Truncated);
             }
-            self.at += len;
+            if at + len > limit {
+                break;
+            }
+            at += len;
         }
+        self.at = at;
         Ok(())
     }
 
@@ -262,30 +308,84 @@ impl<'a> DrawOps<'a> {
         let mut at = self.at;
         let mut depth = self.depth;
         let words = self.words;
-        while at < words.len() {
-            while at + 4 <= words.len() && words[at] == draw_op::RECT {
-                at += 4;
-            }
-            if at >= words.len() {
-                break;
-            }
-            let len = word_len(words, at)?;
-            match words[at] {
+        let total = words.len();
+        while at < total {
+            let op = words[at];
+            let len = match op {
+                draw_op::RECT => 4,
+                draw_op::TEX_QUAD => 9,
+                draw_op::GRAD_RECT => 6,
+                draw_op::TRI => 7,
+                draw_op::TEX_TRI => 12,
                 draw_op::SCISSOR => {
+                    if at + 3 > total {
+                        self.at = at;
+                        self.depth = depth;
+                        self.finished = true;
+                        return Err(DecodeError::Truncated);
+                    }
                     if depth == MAX_CLIP_DEPTH {
+                        self.at = at;
+                        self.depth = depth;
                         self.finished = true;
                         return Err(DecodeError::ClipOverflow);
                     }
                     depth += 1;
+                    at += 3;
+                    continue;
                 }
                 draw_op::SCISSOR_POP => {
                     if depth == 0 {
+                        self.at = at;
+                        self.depth = depth;
                         self.finished = true;
                         return Err(DecodeError::ClipUnderflow);
                     }
                     depth -= 1;
+                    at += 1;
+                    continue;
                 }
-                _ => {}
+                draw_op::GLYPH_RUN => {
+                    if at + 2 > total {
+                        self.at = at;
+                        self.depth = depth;
+                        self.finished = true;
+                        return Err(DecodeError::Truncated);
+                    }
+                    let count = (words[at + 1] >> 16) as usize;
+                    3 + count * 2
+                }
+                draw_op::TEXT_RUN | draw_op::TEXT_RUN_XF => {
+                    if at + 8 > total {
+                        self.at = at;
+                        self.depth = depth;
+                        self.finished = true;
+                        return Err(DecodeError::Truncated);
+                    }
+                    let bytes = words[at + 7] as usize;
+                    let header = if op == draw_op::TEXT_RUN { 8usize } else { 12 };
+                    match header.checked_add(bytes.div_ceil(4)) {
+                        Some(len) => len,
+                        None => {
+                            self.at = at;
+                            self.depth = depth;
+                            self.finished = true;
+                            return Err(DecodeError::Truncated);
+                        }
+                    }
+                }
+                _ => {
+                    self.at = at;
+                    self.depth = depth;
+                    self.finished = true;
+                    return Err(DecodeError::UnknownOperation);
+                }
+            };
+            if len > total - at {
+                self.at = at;
+                self.depth = depth;
+                self.finished = true;
+                return Err(DecodeError::Truncated);
             }
             at += len;
         }
