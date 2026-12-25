@@ -8,8 +8,6 @@ use alloc::{
     borrow::ToOwned,
     format,
     string::{String, ToString},
-    vec,
-    vec::Vec,
 };
 use pocket_drivers::{
     abi::{
@@ -25,8 +23,19 @@ use pocket_runtime::{
     Guest, GuestEnvironment, GuestFrame, OpArg, OpContext, OpResult, RuntimeError,
 };
 use rquickjs::{
-    function::Rest, Array, ArrayBuffer, Coerced, Context, Ctx, Exception, FromJs, Function, IntoJs,
-    Object, Runtime, Value,
+    function::{Args, IntoJsFunc, ParamRequirement, Params, Rest},
+    Array, ArrayBuffer, Coerced, Context, Ctx, Exception, FromJs, Function, IntoJs, Object,
+    Persistent, Runtime, Value,
+};
+
+const MAX_OP_ARGS: usize = 8;
+
+const _: () = {
+    let mut i = 0;
+    while i < OP_DESCRIPTORS.len() {
+        assert!(OP_DESCRIPTORS[i].args.len() <= MAX_OP_ARGS);
+        i += 1;
+    }
 };
 
 /// The canonical profile has required numeric arguments, JS integer coercion,
@@ -40,6 +49,9 @@ pub enum BindingProfile {
 }
 
 pub struct RquickjsGuest {
+    // Declared before `context` and `runtime` so the persistent handle drops
+    // before QuickJS frees the context and runtime.
+    empty_array: Option<Persistent<Value<'static>>>,
     context: Option<Context>,
     runtime: Option<Runtime>,
     profile: BindingProfile,
@@ -108,6 +120,7 @@ impl Default for RquickjsGuest {
 impl RquickjsGuest {
     pub fn new(profile: BindingProfile) -> Self {
         Self {
+            empty_array: None,
             context: None,
             runtime: None,
             profile,
@@ -160,8 +173,13 @@ impl Guest for RquickjsGuest {
         self.heap_limit = environment.heap_limit;
         self.threshold_set = 0;
         let context = self.remember(Context::full(&runtime))?;
-        let result = context.with(|ctx| mount_ui(&ctx, ops, environment, self.profile));
-        self.remember(result)?;
+        let result = context.with(|ctx| {
+            mount_ui(&ctx, ops, environment, self.profile)?;
+            let empty: Value = ctx.eval("Object.freeze([])")?;
+            Ok::<_, rquickjs::Error>(Persistent::save(&ctx, empty))
+        });
+        let empty_array = self.remember(result)?;
+        self.empty_array = Some(empty_array);
         self.context = Some(context);
         self.runtime = Some(runtime);
         Ok(())
@@ -182,8 +200,15 @@ impl Guest for RquickjsGuest {
     }
     fn frame(&mut self, frame: &GuestFrame<'_>) -> Result<(), RuntimeError> {
         let context = self.context.as_ref().ok_or(RuntimeError::Guest)?;
-        let result =
-            context.with(|ctx| call_frame(&ctx, frame).map_err(|error| engine_error(&ctx, error)));
+        let empty_array = self.empty_array.as_ref();
+        let result = context.with(|ctx| {
+            let empty = empty_array
+                .map(|saved| saved.clone().restore(&ctx))
+                .transpose()
+                .map_err(|error| engine_error(&ctx, error))?;
+            call_frame_with_empty(&ctx, frame, empty.as_ref())
+                .map_err(|error| engine_error(&ctx, error))
+        });
         let turn = self.remember(result).and_then(|()| self.collect());
         self.keep_below_limit();
         turn
@@ -200,6 +225,7 @@ impl Guest for RquickjsGuest {
         Ok(())
     }
     fn shutdown(&mut self) {
+        self.empty_array = None;
         self.context = None;
         self.runtime = None;
     }
@@ -208,76 +234,116 @@ impl Guest for RquickjsGuest {
 /// Encode the canonical frame facts into a host-owned QuickJS realm.
 /// The owner drains its job queue before returning from the guest turn.
 pub fn call_frame(ctx: &Ctx<'_>, frame: &GuestFrame<'_>) -> rquickjs::Result<()> {
+    call_frame_with_empty(ctx, frame, None)
+}
+
+fn call_frame_with_empty<'js>(
+    ctx: &Ctx<'js>,
+    frame: &GuestFrame<'_>,
+    empty_array: Option<&Value<'js>>,
+) -> rquickjs::Result<()> {
     let value: Value = ctx.globals().get("frame")?;
     if value.is_undefined() {
         return Ok(());
     }
     let function = Function::from_js(ctx, value)?;
-    let touches = Array::new(ctx.clone())?;
-    let hits = Array::new(ctx.clone())?;
-    let surfaces = Array::new(ctx.clone())?;
-    for (i, value) in frame.touches.iter().enumerate() {
-        touches.set(i, *value)?;
-    }
-    for (i, value) in frame.hits.iter().enumerate() {
-        hits.set(i, *value)?;
-    }
-    for (i, value) in frame.touch_surfaces.iter().enumerate() {
-        surfaces.set(i, *value)?;
-    }
-    let deltas = Array::new(ctx.clone())?;
-    for (i, delta) in frame.axis_deltas.iter().enumerate() {
-        let entry = Object::new(ctx.clone())?;
-        entry.set("axis", delta.id)?;
-        entry.set("delta", delta.delta)?;
-        deltas.set(i, entry)?;
-    }
+    let empty_or_new = || -> rquickjs::Result<Value<'js>> {
+        if let Some(empty) = empty_array {
+            Ok(empty.clone())
+        } else {
+            Ok(Array::new(ctx.clone())?.into_value())
+        }
+    };
+    let touches = if frame.touches.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        for (i, value) in frame.touches.iter().enumerate() {
+            array.set(i, *value)?;
+        }
+        array.into_value()
+    };
+    let hits = if frame.hits.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        for (i, value) in frame.hits.iter().enumerate() {
+            array.set(i, *value)?;
+        }
+        array.into_value()
+    };
+    let surfaces = if frame.touch_surfaces.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        for (i, value) in frame.touch_surfaces.iter().enumerate() {
+            array.set(i, *value)?;
+        }
+        array.into_value()
+    };
+    let deltas = if frame.axis_deltas.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        for (i, delta) in frame.axis_deltas.iter().enumerate() {
+            let entry = Object::new(ctx.clone())?;
+            entry.set("axis", delta.id)?;
+            entry.set("delta", delta.delta)?;
+            array.set(i, entry)?;
+        }
+        array.into_value()
+    };
     let motion = motion_value(ctx, frame.motion)?;
     // The frame's text events, the ninth argument, as the QuickJS C guest
     // shapes them: {kind, text, selectionStart, selectionEnd, repeat}.
-    let text = Array::new(ctx.clone())?;
-    let mut count = 0;
-    for event in frame.text.iter() {
-        let (kind, payload, start, end, repeat) = match event {
-            TextEvent::Key {
-                key,
-                pressed,
-                repeat,
-            } => (
-                if *pressed {
-                    POCKET_TEXT_KEY_DOWN
-                } else {
-                    POCKET_TEXT_KEY_UP
-                },
-                key.as_str(),
-                0,
-                0,
-                *repeat,
-            ),
-            TextEvent::Commit(payload) => (POCKET_TEXT_COMMIT, payload.as_str(), 0, 0, false),
-            TextEvent::Composition {
-                text,
-                selection_start,
-                selection_end,
-            } => (
-                POCKET_TEXT_COMPOSITION,
-                text.as_str(),
-                *selection_start,
-                *selection_end,
-                false,
-            ),
-            TextEvent::CompositionEnd => (POCKET_TEXT_COMPOSITION_END, "", 0, 0, false),
-            _ => continue,
-        };
-        let entry = Object::new(ctx.clone())?;
-        entry.set("kind", kind)?;
-        entry.set("text", payload)?;
-        entry.set("selectionStart", start)?;
-        entry.set("selectionEnd", end)?;
-        entry.set("repeat", repeat)?;
-        text.set(count, entry)?;
-        count += 1;
-    }
+    let text = if frame.text.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        let mut count = 0;
+        for event in frame.text.iter() {
+            let (kind, payload, start, end, repeat) = match event {
+                TextEvent::Key {
+                    key,
+                    pressed,
+                    repeat,
+                } => (
+                    if *pressed {
+                        POCKET_TEXT_KEY_DOWN
+                    } else {
+                        POCKET_TEXT_KEY_UP
+                    },
+                    key.as_str(),
+                    0,
+                    0,
+                    *repeat,
+                ),
+                TextEvent::Commit(payload) => (POCKET_TEXT_COMMIT, payload.as_str(), 0, 0, false),
+                TextEvent::Composition {
+                    text,
+                    selection_start,
+                    selection_end,
+                } => (
+                    POCKET_TEXT_COMPOSITION,
+                    text.as_str(),
+                    *selection_start,
+                    *selection_end,
+                    false,
+                ),
+                TextEvent::CompositionEnd => (POCKET_TEXT_COMPOSITION_END, "", 0, 0, false),
+                _ => continue,
+            };
+            let entry = Object::new(ctx.clone())?;
+            entry.set("kind", kind)?;
+            entry.set("text", payload)?;
+            entry.set("selectionStart", start)?;
+            entry.set("selectionEnd", end)?;
+            entry.set("repeat", repeat)?;
+            array.set(count, entry)?;
+            count += 1;
+        }
+        array.into_value()
+    };
     // The frame's pointer with its scroll, the tenth argument, as the
     // QuickJS C guest shapes it: {surface, x, y, buttons, scrollX, scrollY},
     // or null without a pointer.
@@ -296,23 +362,28 @@ pub fn call_frame(ctx: &Ctx<'_>, frame: &GuestFrame<'_>) -> rquickjs::Result<()>
     };
     // The exact position of each touches word, the eleventh argument:
     // x then y per word, as the QuickJS C guest passes it.
-    let positions = Array::new(ctx.clone())?;
-    for (i, value) in frame.touch_positions.iter().enumerate() {
-        positions.set(i, *value as f64)?;
-    }
-    function.call::<_, ()>((Rest(vec![
-        frame.buttons.into_js(ctx)?,
-        frame.analog.into_js(ctx)?,
-        touches.into_value(),
-        hits.into_value(),
-        surfaces.into_value(),
-        frame.right_analog.into_js(ctx)?,
-        deltas.into_value(),
-        motion,
-        text.into_value(),
-        pointer,
-        positions.into_value(),
-    ]),))
+    let positions = if frame.touch_positions.is_empty() {
+        empty_or_new()?
+    } else {
+        let array = Array::new(ctx.clone())?;
+        for (i, value) in frame.touch_positions.iter().enumerate() {
+            array.set(i, *value as f64)?;
+        }
+        array.into_value()
+    };
+    let mut args = Args::new(ctx.clone(), 11);
+    args.push_arg(frame.buttons)?;
+    args.push_arg(frame.analog)?;
+    args.push_arg(touches)?;
+    args.push_arg(hits)?;
+    args.push_arg(surfaces)?;
+    args.push_arg(frame.right_analog)?;
+    args.push_arg(deltas)?;
+    args.push_arg(motion)?;
+    args.push_arg(text)?;
+    args.push_arg(pointer)?;
+    args.push_arg(positions)?;
+    function.call_arg::<()>(args)
 }
 
 /// The text of a guest failure: a thrown Error's message and stack (the
@@ -400,11 +471,12 @@ pub fn mount_ui<'js>(
         if !permitted(profile, descriptor.id) || !ops.supports_op(descriptor.id) {
             continue;
         }
-        let dispatcher = ops.clone();
         let function = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, Rest(values): Rest<Value<'js>>| {
-                invoke(&ctx, &dispatcher, descriptor, values, profile)
+            OpHandler {
+                ops: ops.clone(),
+                descriptor,
+                profile,
             },
         )?;
         function.set_name(descriptor.name)?;
@@ -462,9 +534,26 @@ pub fn mount_ui<'js>(
     globals.set("ui", ui)
 }
 
-enum Prepared {
+struct OpHandler {
+    ops: OpContext,
+    descriptor: &'static OpDescriptor,
+    profile: BindingProfile,
+}
+
+impl<'js> IntoJsFunc<'js, ()> for OpHandler {
+    fn param_requirements() -> ParamRequirement {
+        ParamRequirement::any()
+    }
+
+    fn call<'a>(&self, params: Params<'a, 'js>) -> rquickjs::Result<Value<'js>> {
+        invoke(params.ctx(), &self.ops, self.descriptor, &params, self.profile)
+    }
+}
+
+enum Prepared<'js> {
     Integer(i64),
     Real(f64),
+    CString(rquickjs::CString<'js>),
     String(String),
     Bytes,
 }
@@ -554,20 +643,43 @@ fn string_value<'js>(
             .map_err(|_| Exception::throw_internal(ctx, "invalid UTF-8")),
     }
 }
+fn prepared_string<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    profile: BindingProfile,
+    empty_invalid: bool,
+) -> rquickjs::Result<Prepared<'js>> {
+    let string = Coerced::<rquickjs::String>::from_js(ctx, value)?.0;
+    let raw = string.to_cstring()?;
+    let bytes = unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
+    if core::str::from_utf8(bytes).is_ok() {
+        return Ok(Prepared::CString(raw));
+    }
+    if empty_invalid {
+        return Ok(Prepared::String(String::new()));
+    }
+    match profile {
+        BindingProfile::Canonical => Ok(Prepared::String(
+            String::from_utf8_lossy(bytes).into_owned(),
+        )),
+        BindingProfile::Idf => Err(Exception::throw_internal(ctx, "invalid UTF-8")),
+    }
+}
 fn invoke<'js>(
     ctx: &Ctx<'js>,
     ops: &OpContext,
     descriptor: &OpDescriptor,
-    values: Vec<Value<'js>>,
+    params: &Params<'_, 'js>,
     profile: BindingProfile,
 ) -> rquickjs::Result<Value<'js>> {
+    let value_count = params.len();
     // IDF's text query wrappers return an empty answer before string coercion
     // when the old call omitted its text/width arguments.
     if profile == BindingProfile::Idf
-        && ((descriptor.id == 16 && values.is_empty()) || (descriptor.id == 43 && values.len() < 3))
+        && ((descriptor.id == 16 && value_count == 0) || (descriptor.id == 43 && value_count < 3))
     {
-        if let Some(value) = values.get(1) {
-            let _ = Coerced::<i32>::from_js(ctx, value.clone())?;
+        if let Some(value) = params.arg(1) {
+            let _ = Coerced::<i32>::from_js(ctx, value)?;
         }
         return if descriptor.id == 16 {
             0.0.into_js(ctx)
@@ -575,9 +687,8 @@ fn invoke<'js>(
             Ok(Array::new(ctx.clone())?.into_value())
         };
     }
-    let mut prepared: Vec<Prepared> = (0..descriptor.args.len())
-        .map(|_| Prepared::Bytes)
-        .collect();
+    let arg_count = descriptor.args.len();
+    let mut prepared: [Prepared<'js>; MAX_OP_ARGS] = [const { Prepared::Bytes }; MAX_OP_ARGS];
     // Convert all scalars and strings before borrowing any JS backing storage.
     // User-defined valueOf/toString may reenter a UI operation here.
     for pass in 0..2 {
@@ -585,10 +696,9 @@ fn invoke<'js>(
             if (arg.kind == ArgKind::String) != (pass == 1) || arg.kind == ArgKind::Bytes {
                 continue;
             }
-            let missing = index >= values.len();
-            let value = values
-                .get(index)
-                .cloned()
+            let missing = index >= value_count;
+            let value = params
+                .arg(index)
                 .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
             let optional = arg.optional && (missing || value.is_undefined());
             if missing
@@ -600,12 +710,12 @@ fn invoke<'js>(
             }
             prepared[index] = match arg.kind {
                 ArgKind::Bytes => Prepared::Bytes,
-                ArgKind::String => Prepared::String(string_value(
+                ArgKind::String => prepared_string(
                     ctx,
                     value,
                     profile,
                     profile == BindingProfile::Idf && matches!(descriptor.id, 16 | 43),
-                )?),
+                )?,
                 ArgKind::Real => Prepared::Real(if optional || missing {
                     0.0
                 } else {
@@ -636,33 +746,39 @@ fn invoke<'js>(
             };
         }
     }
-    let mut buffers = Vec::new();
+    let mut buffers: [Option<BorrowedBytes<'js>>; MAX_OP_ARGS] = [const { None }; MAX_OP_ARGS];
     for (index, arg) in descriptor.args.iter().enumerate() {
         if arg.kind == ArgKind::Bytes {
-            let value = values
-                .get(index)
+            let value = params
+                .arg(index)
                 .ok_or_else(|| Exception::throw_type(ctx, "missing UI bytes argument"))?;
-            buffers.push((index, byte_view(ctx, value.clone(), profile)?));
+            buffers[index] = Some(byte_view(ctx, value, profile)?);
         }
     }
-    let mut args = Vec::with_capacity(prepared.len());
-    for (index, value) in prepared.iter().enumerate() {
-        args.push(match value {
+    let mut args = [OpArg::Integer(0); MAX_OP_ARGS];
+    for (index, value) in prepared[..arg_count].iter().enumerate() {
+        args[index] = match value {
             Prepared::Integer(value) => OpArg::Integer(*value),
             Prepared::Real(value) => OpArg::Real(*value),
+            Prepared::CString(raw) => {
+                // SAFETY: `raw` is a live NUL-terminated QuickJS UTF-8 buffer
+                // borrowed until `dispatch` returns.
+                OpArg::Bytes(unsafe {
+                    core::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len())
+                })
+            }
             Prepared::String(value) => OpArg::Bytes(value.as_bytes()),
             Prepared::Bytes => {
-                let view = &buffers.iter().find(|(i, _)| *i == index).unwrap().1;
+                let view = buffers[index].as_ref().unwrap();
                 // SAFETY: every scalar and string coercion finished before
                 // `byte_view`; `byte_view` runs no user JS; `dispatch` is a
                 // native operation, and `args` is dropped before any JS result
                 // or exception is constructed.
                 OpArg::Bytes(unsafe { view.bytes()? })
             }
-        });
+        };
     }
-    let result = ops.dispatch(descriptor.id, &args);
-    drop(args);
+    let result = ops.dispatch(descriptor.id, &args[..arg_count]);
     let result = result.map_err(|_| Exception::throw_internal(ctx, "UI operation failed"))?;
     result_value(ctx, descriptor.result, result)
 }
@@ -957,6 +1073,26 @@ mod tests {
             &guest,
             "received.length===11 && received[10].length===2 && received[10][0]===0 && received[2][0]===0x40040000 && received[4][0]===1 && received[6][0].axis===1 && received[6][0].delta===-5 && received[7].timestamp===100 && received[8].length===2 && received[8][0].kind===2 && received[8][0].text==='hi' && received[8][1].kind===0 && received[8][1].text==='Enter' && received[8][1].repeat===false && JSON.stringify(received[9])==='{\"surface\":0,\"x\":1500.5,\"y\":7.25,\"buttons\":0,\"scrollX\":0,\"scrollY\":-12.5}' && drained"
         ));
+        guest
+            .frame(&GuestFrame {
+                buttons: 0,
+                analog: 0x8080,
+                touches: &[],
+                hits: &[],
+                touch_surfaces: &[],
+                right_analog: 0x8080,
+                axis_deltas: &[],
+                motion: None,
+                text: &[],
+                pointer: None,
+                scroll: [0.0; 2],
+                touch_positions: &[],
+            })
+            .unwrap();
+        assert!(evaluate::<bool>(
+            &guest,
+            "received.length===11 && [2,3,4,6,8,10].every(i=>Array.isArray(received[i]) && received[i].length===0 && Object.isFrozen(received[i])) && received[2]===received[3]"
+        ));
     }
     #[test]
     fn garbage_is_collected_before_the_heap_limit_with_the_live_heap_above_half_of_it() {
@@ -1077,6 +1213,7 @@ mod tests {
     #[cfg(not(feature = "std"))]
     #[test]
     fn console_levels_reach_the_log_facade_without_std() {
+        use alloc::vec::Vec;
         use std::sync::Mutex;
         struct Capture(Mutex<Vec<(log::Level, String)>>);
         impl log::Log for Capture {
