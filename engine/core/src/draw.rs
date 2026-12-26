@@ -1512,7 +1512,7 @@ impl<'a> Walker<'a> {
         if self.paint_cache.subtrees.can_cache(slot)
             && ((node.node_type == spec::NodeType::Text as u8
                 && (!node.text.is_empty() || !node.children.is_empty()))
-                || (node.node_type == spec::NodeType::View as u8 && !node.children.is_empty()))
+                || node.node_type == spec::NodeType::View as u8)
         {
             let context = [
                 parent_world.a.to_bits(),

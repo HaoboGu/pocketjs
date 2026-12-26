@@ -401,6 +401,48 @@ impl Resolved {
         self.rotate_x != 0.0 || self.rotate_y != 0.0 || self.perspective > 0.0
     }
 
+    /// True when every layout- and text-shaping-affecting field matches `other`.
+    pub fn same_layout(&self, other: &Resolved) -> bool {
+        #[inline(always)]
+        fn same_f32(a: f32, b: f32) -> bool {
+            (a.is_nan() && b.is_nan()) || a == b
+        }
+        #[inline(always)]
+        fn same_f32_4(a: [f32; 4], b: [f32; 4]) -> bool {
+            same_f32(a[0], b[0])
+                && same_f32(a[1], b[1])
+                && same_f32(a[2], b[2])
+                && same_f32(a[3], b[3])
+        }
+        self.flex_dir == other.flex_dir
+            && self.justify == other.justify
+            && self.align == other.align
+            && self.flex_wrap == other.flex_wrap
+            && self.pos_type == other.pos_type
+            && self.display == other.display
+            && self.overflow == other.overflow
+            && self.contain == other.contain
+            && self.font_slot == other.font_slot
+            && self.text_align == other.text_align
+            && self.text_wrap == other.text_wrap
+            && self.declares_transform() == other.declares_transform()
+            && same_f32(self.width, other.width)
+            && same_f32(self.height, other.height)
+            && same_f32(self.min_w, other.min_w)
+            && same_f32(self.min_h, other.min_h)
+            && same_f32(self.max_w, other.max_w)
+            && same_f32(self.max_h, other.max_h)
+            && same_f32_4(self.padding, other.padding)
+            && same_f32_4(self.margin, other.margin)
+            && same_f32(self.gap, other.gap)
+            && same_f32(self.grow, other.grow)
+            && same_f32(self.shrink, other.shrink)
+            && same_f32(self.basis, other.basis)
+            && same_f32_4(self.inset, other.inset)
+            && same_f32(self.line_height, other.line_height)
+            && same_f32(self.tracking, other.tracking)
+    }
+
     /// Apply one (prop id, raw u32 payload). Unknown props are ignored.
     pub fn apply(&mut self, prop: u8, bits: u32) {
         use spec::prop as p;

@@ -518,6 +518,7 @@ impl<const MAX_REGIONS: usize> DamageTracker<MAX_REGIONS> {
     }
 
     /// Record the DrawList after its [`DamagePlan`] has been rendered.
+    #[inline(never)]
     pub fn commit(&mut self, ui: &impl RenderResources, words: &[u32], target: DamageTarget) {
         // The snapshot already holds this list for this target and these
         // resources, and no texture changed since: its words, decoded
@@ -1042,6 +1043,7 @@ fn try_resync_damage<'a, const MAX_REGIONS: usize>(
     )
 }
 
+#[inline(never)]
 fn try_resync_window<'a, const WIN: usize, const BUCKETS: usize, const MAX_REGIONS: usize>(
     ui: &impl RenderResources,
     old_before: &crate::DrawOps<'a>,

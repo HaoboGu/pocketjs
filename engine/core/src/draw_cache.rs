@@ -5,7 +5,7 @@ use crate::{spec, tree::Tree};
 use alloc::vec::Vec;
 
 const MAX_ENTRIES: usize = 255;
-const MAX_WORDS_PER_ENTRY: usize = 256;
+const MAX_WORDS_PER_ENTRY: usize = 1024;
 const MAX_TOTAL_WORDS: usize = 4096;
 const MAX_TOTAL_TEXTURES: usize = 512;
 pub(crate) type Context = [u32; 13];

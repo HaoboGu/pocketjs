@@ -1085,10 +1085,14 @@ impl Ui {
             };
             node.style_initialized = true;
         }
-        self.retarget(slot, &old, was_initialized);
+        let layout_changed = self.retarget(slot, &old, was_initialized);
         self.restart_timelines(slot);
         self.refresh_region(slot);
-        self.mark_layout_style(slot);
+        if !was_initialized || layout_changed {
+            self.mark_layout_style(slot);
+        } else {
+            self.tree.mark_paint(slot);
+        }
     }
 
     /// Set a single dynamic prop. `value` carries the payload per
@@ -1932,14 +1936,20 @@ impl Ui {
         if let Some(slot) = self.tree.resolve(old_focused) {
             let old = style::resolve_animated(&self.tree.slots[slot as usize], &self.styles, true);
             self.tree.slots[slot as usize].focused = false;
-            self.retarget(slot, &old, true);
-            self.mark_layout_style(slot);
+            if self.retarget(slot, &old, true) {
+                self.mark_layout_style(slot);
+            } else {
+                self.tree.mark_paint(slot);
+            }
         }
         if let Some(slot) = self.tree.resolve(target) {
             let old = style::resolve_animated(&self.tree.slots[slot as usize], &self.styles, true);
             self.tree.slots[slot as usize].focused = true;
-            self.retarget(slot, &old, true);
-            self.mark_layout_style(slot);
+            if self.retarget(slot, &old, true) {
+                self.mark_layout_style(slot);
+            } else {
+                self.tree.mark_paint(slot);
+            }
         }
     }
 
@@ -2006,8 +2016,11 @@ impl Ui {
         }
         let old = style::resolve_animated(&self.tree.slots[slot as usize], &self.styles, true);
         self.tree.slots[slot as usize].hovered = hovered;
-        self.retarget(slot, &old, true);
-        self.mark_layout_style(slot);
+        if self.retarget(slot, &old, true) {
+            self.mark_layout_style(slot);
+        } else {
+            self.tree.mark_paint(slot);
+        }
     }
 
     /// Rounded layout box of a node after pending layout settles, as four
@@ -2050,8 +2063,11 @@ impl Ui {
         }
         let old = style::resolve_animated(&self.tree.slots[slot as usize], &self.styles, true);
         self.tree.slots[slot as usize].active = active;
-        self.retarget(slot, &old, true);
-        self.mark_layout_style(slot);
+        if self.retarget(slot, &old, true) {
+            self.mark_layout_style(slot);
+        } else {
+            self.tree.mark_paint(slot);
+        }
     }
 
     // ---- virtual cursor (spec ops 27..29, input.cursor capability) ---------
@@ -3032,7 +3048,7 @@ impl Ui {
     /// the masked animatable props that changed (from = `old` appearance,
     /// to = the new resolved target sans animation values), and drop stale
     /// anim values so the new style shows through.
-    fn retarget(&mut self, slot: u32, old: &style::Resolved, allow_transition: bool) {
+    fn retarget(&mut self, slot: u32, old: &style::Resolved, allow_transition: bool) -> bool {
         let node_id = self.tree.slots[slot as usize].id(slot);
         let target = style::resolve(&self.tree.slots[slot as usize], &self.styles, false);
         let transition = self
@@ -3096,6 +3112,15 @@ impl Ui {
         let node = &mut self.tree.slots[slot as usize];
         node.anim_values
             .retain(|&(p, _)| spawned[p as usize] || anims.has_live(node_id, p));
+        if node.anim_values.is_empty() {
+            !old.same_layout(&target)
+        } else {
+            let mut after = target;
+            for &(p, v) in &node.anim_values {
+                after.apply(p, v);
+            }
+            !old.same_layout(&after)
+        }
     }
 }
 
